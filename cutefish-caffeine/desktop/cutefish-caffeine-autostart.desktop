@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Cafeína
+Name[es]=Cafeína
+Comment=Applet de cafeína en la bandeja del sistema
+Comment[es]=Applet de cafeína en la bandeja del sistema
+Exec=cutefish-caffeine
+Icon=cutefish-caffeine
+Terminal=false
+NoDisplay=true
+OnlyShowIn=Cutefish;

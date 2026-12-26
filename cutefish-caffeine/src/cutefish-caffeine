@@ -1,0 +1,730 @@
+#!/usr/bin/env python3
+# cutefish-caffeine: applet de cafeína para CutefishOS
+#
+# Muestra un icono en la bandeja del sistema para activar o desactivar el
+# modo cafeína (evita el apagado de pantalla, el bloqueo y la suspensión).
+# La duración se elige desde el menú contextual.
+
+import math
+import os
+import signal
+import subprocess
+import sys
+import time
+
+import dbus
+import dbus.mainloop.glib
+import dbus.service
+from gi.repository import GLib
+
+APP_ID = "cutefish-caffeine"
+APP_NAME = "Cafeína"
+SERVICE_NAME = "org.cutefish.Caffeine"
+SNI_NAME_PREFIX = "org.kde.StatusNotifierItem"
+SNI_PATH = "/StatusNotifierItem"
+MENU_PATH = "/MenuBar"
+CONTROL_PATH = "/Caffeine"
+WATCHER_NAME = "org.kde.StatusNotifierWatcher"
+WATCHER_PATH = "/StatusNotifierWatcher"
+SCREENSAVER_NAME = "org.freedesktop.ScreenSaver"
+
+ICON_INACTIVE = "caffeine-cup-empty-symbolic"
+ICON_ACTIVE = "caffeine-cup-full-symbolic"
+
+INHIBIT_REASON = "Modo cafeína activado"
+
+# (id de menú, etiqueta, duración en minutos; 0 = siempre)
+DURATIONS = (
+    (10, "15 minutos", 15),
+    (11, "30 minutos", 30),
+    (12, "1 hora", 60),
+    (13, "2 horas", 120),
+    (14, "4 horas", 240),
+    (15, "8 horas", 480),
+    (16, "Siempre", 0),
+)
+DURATION_BY_ID = {item_id: minutes for item_id, _label, minutes in DURATIONS}
+DEFAULT_DURATION = 30
+
+ID_TOGGLE = 1
+ID_SEPARATOR_TOP = 2
+ID_DURATION_MENU = 3
+ID_SEPARATOR_BOTTOM = 4
+ID_STATUS = 5
+ID_QUIT = 7
+
+
+def vstr(value):
+    return dbus.String(value, variant_level=1)
+
+
+def vbool(value):
+    return dbus.Boolean(value, variant_level=1)
+
+
+def vi32(value):
+    return dbus.Int32(value, variant_level=1)
+
+
+def menu_item_props(label):
+    return {
+        "label": vstr(label),
+        "enabled": vbool(True),
+        "visible": vbool(True),
+    }
+
+
+class Inhibitor:
+    """Mantiene activos los bloqueos de salvapantallas y de suspensión."""
+
+    def __init__(self, bus):
+        self.bus = bus
+        self.cookie = None
+        self.screensaver = None
+        self.proc = None
+
+    def start(self):
+        self._start_screensaver()
+        self._start_systemd()
+
+    def stop(self):
+        self._stop_screensaver()
+        self._stop_systemd()
+
+    def _start_screensaver(self):
+        if self.cookie is not None:
+            return
+        for path in ("/org/freedesktop/ScreenSaver", "/ScreenSaver"):
+            try:
+                obj = self.bus.get_object(SCREENSAVER_NAME, path)
+                cookie = obj.Inhibit(
+                    APP_NAME,
+                    INHIBIT_REASON,
+                    dbus_interface="org.freedesktop.ScreenSaver",
+                    timeout=2,
+                )
+            except dbus.DBusException:
+                continue
+            self.cookie = int(cookie)
+            self.screensaver = obj
+            return
+
+    def _stop_screensaver(self):
+        cookie = self.cookie
+        obj = self.screensaver
+        self.cookie = None
+        self.screensaver = None
+        if cookie is None or obj is None:
+            return
+        try:
+            obj.UnInhibit(
+                dbus.UInt32(cookie),
+                dbus_interface="org.freedesktop.ScreenSaver",
+                timeout=2,
+            )
+        except dbus.DBusException:
+            pass
+
+    def _start_systemd(self):
+        if self.proc is not None and self.proc.poll() is None:
+            return
+        try:
+            self.proc = subprocess.Popen(
+                [
+                    "systemd-inhibit",
+                    "--what=idle:sleep",
+                    "--who=" + APP_NAME,
+                    "--why=" + INHIBIT_REASON,
+                    "--mode=block",
+                    "sleep",
+                    "infinity",
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except OSError:
+            self.proc = None
+
+    def _stop_systemd(self):
+        proc = self.proc
+        self.proc = None
+        if proc is None or proc.poll() is not None:
+            return
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            try:
+                proc.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                pass
+
+
+class CaffeineApp:
+    def __init__(self, bus, loop):
+        self.bus = bus
+        self.loop = loop
+        self.menu = None
+        self.sni = None
+        self.inhibitor = Inhibitor(bus)
+
+        self.active = False
+        self.duration = DEFAULT_DURATION
+        self.deadline = None  # time.monotonic() o None si es "Siempre"
+        self.timer_id = None
+        self.quitting = False
+
+        self.last_tooltip = None
+        self.last_status_label = None
+
+    # --- Estado ---------------------------------------------------------
+
+    def remaining_seconds(self):
+        if not self.active:
+            return 0
+        if self.deadline is None:
+            return None
+        return max(0, int(math.ceil(self.deadline - time.monotonic())))
+
+    def _format_clock(self, seconds):
+        seconds = max(0, int(seconds))
+        hours, rem = divmod(seconds, 3600)
+        minutes, secs = divmod(rem, 60)
+        if hours:
+            return "%d:%02d:%02d" % (hours, minutes, secs)
+        return "%02d:%02d" % (minutes, secs)
+
+    def status_label(self):
+        if not self.active:
+            return "Cafeína inactiva"
+        remaining = self.remaining_seconds()
+        if remaining is None:
+            return "Cafeína activa (siempre)"
+        return "Restante: " + self._format_clock(remaining)
+
+    def tooltip_text(self):
+        if not self.active:
+            return "Cafeína inactiva"
+        remaining = self.remaining_seconds()
+        if remaining is None:
+            return "Cafeína activa — siempre"
+        if remaining >= 60:
+            minutes = int(math.ceil(remaining / 60.0))
+            if minutes == 1:
+                return "Cafeína activa — 1 minuto restante"
+            return "Cafeína activa — %d minutos restantes" % minutes
+        if remaining == 1:
+            return "Cafeína activa — 1 segundo restante"
+        return "Cafeína activa — %d segundos restantes" % remaining
+
+    def icon_name(self):
+        return ICON_ACTIVE if self.active else ICON_INACTIVE
+
+    # --- Acciones -------------------------------------------------------
+
+    def toggle(self):
+        if self.active:
+            self.deactivate()
+        else:
+            self.activate()
+
+    def activate(self):
+        if self.active:
+            return
+        self.active = True
+        if self.duration == 0:
+            self.deadline = None
+        else:
+            self.deadline = time.monotonic() + self.duration * 60
+        self.inhibitor.start()
+        self._schedule_tick()
+        self._sync_ui(layout=True)
+
+    def deactivate(self):
+        was_active = self.active
+        self._cancel_tick()
+        self.active = False
+        self.deadline = None
+        self.inhibitor.stop()
+        if was_active:
+            self._sync_ui(layout=True)
+
+    def set_duration(self, minutes):
+        self.duration = minutes
+        if not self.active:
+            self.activate()
+            return
+        self._cancel_tick()
+        if minutes == 0:
+            self.deadline = None
+        else:
+            self.deadline = time.monotonic() + minutes * 60
+            self._schedule_tick()
+        self._sync_ui(layout=True)
+
+    def on_menu_click(self, item_id):
+        if item_id == ID_TOGGLE:
+            self.toggle()
+        elif item_id in DURATION_BY_ID:
+            self.set_duration(DURATION_BY_ID[item_id])
+        elif item_id == ID_QUIT:
+            self.quit()
+
+    def quit(self):
+        if self.quitting:
+            return
+        self.quitting = True
+        self.deactivate()
+        self.loop.quit()
+
+    # --- Temporizador ---------------------------------------------------
+
+    def _schedule_tick(self):
+        if self.timer_id is None:
+            self.timer_id = GLib.timeout_add(1000, self._on_tick)
+
+    def _cancel_tick(self):
+        if self.timer_id is not None:
+            GLib.source_remove(self.timer_id)
+            self.timer_id = None
+
+    def _on_tick(self):
+        if not self.active:
+            self.timer_id = None
+            return False
+        if self.deadline is not None and time.monotonic() >= self.deadline:
+            self.timer_id = None
+            self.deactivate()
+            return False
+        self._refresh_countdown()
+        return True
+
+    # --- Interfaz -------------------------------------------------------
+
+    def _refresh_countdown(self):
+        if self.quitting:
+            return
+        label = self.status_label()
+        if label != self.last_status_label and self.menu is not None:
+            self.last_status_label = label
+            self.menu.update_item_label(ID_STATUS, label)
+        tip = self.tooltip_text()
+        if tip != self.last_tooltip and self.sni is not None:
+            self.last_tooltip = tip
+            self.sni.emit_tooltip()
+
+    def _sync_ui(self, layout=False):
+        self.last_tooltip = self.tooltip_text()
+        self.last_status_label = self.status_label()
+        if self.sni is not None:
+            self.sni.emit_changed()
+        if layout and self.menu is not None:
+            self.menu.bump_layout()
+
+    def menu_items(self):
+        active = self.active
+        toggle_label = "Desactivar cafeína" if active else "Activar cafeína"
+        items = [
+            (ID_TOGGLE, menu_item_props(toggle_label), []),
+            (ID_SEPARATOR_TOP, {"type": vstr("separator")}, []),
+            (
+                ID_DURATION_MENU,
+                {
+                    "label": vstr("Duración"),
+                    "enabled": vbool(True),
+                    "visible": vbool(True),
+                    "children-display": vstr("submenu"),
+                },
+                self.duration_items(),
+            ),
+            (
+                ID_STATUS,
+                {
+                    "label": vstr(self.status_label()),
+                    "enabled": vbool(False),
+                    "visible": vbool(active),
+                },
+                [],
+            ),
+            (ID_SEPARATOR_BOTTOM, {"type": vstr("separator")}, []),
+            (ID_QUIT, menu_item_props("Salir"), []),
+        ]
+        return items
+
+    def duration_items(self):
+        children = []
+        for item_id, label, minutes in DURATIONS:
+            children.append(
+                (
+                    item_id,
+                    {
+                        "label": vstr(label),
+                        "enabled": vbool(True),
+                        "visible": vbool(True),
+                        "toggle-type": vstr("radio"),
+                        "toggle-state": vi32(1 if self.duration == minutes else 0),
+                    },
+                    [],
+                )
+            )
+        return children
+
+
+class Menu(dbus.service.Object):
+    def __init__(self, bus, app):
+        super().__init__(bus, MENU_PATH)
+        self.app = app
+        self.revision = 1
+
+    @staticmethod
+    def _layout_node(item_id, props, children, depth):
+        sub = []
+        if depth != 0:
+            next_depth = depth - 1 if depth > 0 else -1
+            for child_id, child_props, child_children in children:
+                sub.append(Menu._layout_node(child_id, child_props, child_children, next_depth))
+        return dbus.Struct(
+            (
+                dbus.Int32(item_id),
+                props,
+                dbus.Array(sub, signature="v"),
+            ),
+            signature="ia{sv}av",
+        )
+
+    @dbus.service.method("com.canonical.dbusmenu", in_signature="iias", out_signature="u(ia{sv}av)")
+    def GetLayout(self, parent_id, recursion_depth, property_names):
+        items = self.app.menu_items()
+        depth = int(recursion_depth)
+        if int(parent_id) == 0:
+            root = self._layout_node(0, {}, items, depth)
+        else:
+            root = self._layout_node(int(parent_id), {}, [], 0)
+            for item_id, props, children in items:
+                if item_id == int(parent_id):
+                    root = self._layout_node(item_id, props, children, depth)
+                    break
+        return dbus.UInt32(self.revision), root
+
+    @dbus.service.method("com.canonical.dbusmenu", in_signature="aias", out_signature="a(ia{sv})")
+    def GetGroupProperties(self, ids, property_names):
+        wanted_ids = set(int(i) for i in ids)
+        wanted_names = set(str(n) for n in property_names)
+        result = []
+        for item_id, props, _children in self.app.menu_items():
+            if wanted_ids and item_id not in wanted_ids:
+                continue
+            if wanted_names:
+                props = {k: v for k, v in props.items() if k in wanted_names}
+            result.append((dbus.Int32(item_id), props))
+        return result
+
+    @dbus.service.method("com.canonical.dbusmenu", in_signature="is", out_signature="v")
+    def GetProperty(self, item_id, name):
+        name = str(name)
+        for iid, props, _children in self.app.menu_items():
+            if iid == int(item_id) and name in props:
+                return props[name]
+        return vstr("")
+
+    @dbus.service.method("com.canonical.dbusmenu", in_signature="isvu", out_signature="")
+    def Event(self, item_id, event_id, data, timestamp):
+        if str(event_id) == "clicked":
+            self.app.on_menu_click(int(item_id))
+
+    @dbus.service.method("com.canonical.dbusmenu", in_signature="i", out_signature="b")
+    def AboutToShow(self, item_id):
+        return False
+
+    @dbus.service.method("com.canonical.dbusmenu", in_signature="ai", out_signature="aiai")
+    def AboutToShowGroup(self, ids):
+        return (
+            dbus.Array([], signature="i"),
+            dbus.Array([], signature="i"),
+        )
+
+    @dbus.service.signal("com.canonical.dbusmenu", signature="a(ia{sv})a(ias)")
+    def ItemsPropertiesUpdated(self, updated, removed):
+        pass
+
+    @dbus.service.signal("com.canonical.dbusmenu", signature="ui")
+    def LayoutUpdated(self, revision, parent):
+        pass
+
+    @dbus.service.signal("com.canonical.dbusmenu", signature="iu")
+    def ItemActivationRequested(self, item_id, timestamp):
+        pass
+
+    def bump_layout(self):
+        self.revision += 1
+        self.LayoutUpdated(dbus.UInt32(self.revision), dbus.Int32(0))
+
+    def update_item_label(self, item_id, label):
+        self.ItemsPropertiesUpdated(
+            [(dbus.Int32(item_id), {"label": vstr(label)})],
+            [],
+        )
+
+    def _menu_props(self):
+        return {
+            "Version": dbus.UInt32(3, variant_level=1),
+            "TextDirection": vstr("ltr"),
+            "Status": vstr("normal"),
+            "IconThemePath": dbus.Array([], signature="s", variant_level=1),
+        }
+
+    @dbus.service.method("org.freedesktop.DBus.Properties", in_signature="ss", out_signature="v")
+    def Get(self, interface, prop):
+        props = self._menu_props()
+        if str(prop) in props:
+            return props[str(prop)]
+        return vstr("")
+
+    @dbus.service.method("org.freedesktop.DBus.Properties", in_signature="s", out_signature="a{sv}")
+    def GetAll(self, interface):
+        return self._menu_props()
+
+    @dbus.service.method("org.freedesktop.DBus.Properties", in_signature="ssv", out_signature="")
+    def Set(self, interface, prop, value):
+        pass
+
+
+class StatusNotifierItem(dbus.service.Object):
+    def __init__(self, bus, app):
+        super().__init__(bus, SNI_PATH)
+        self.app = app
+
+    def _props(self):
+        tip = self.app.tooltip_text()
+        return {
+            "Category": vstr("ApplicationStatus"),
+            "Id": vstr(APP_ID),
+            "Title": vstr(APP_NAME),
+            "Status": vstr("Active"),
+            "WindowId": vi32(0),
+            "IconName": vstr(self.app.icon_name()),
+            "IconPixmap": dbus.Array([], signature="(iiay)", variant_level=1),
+            "OverlayIconName": vstr(""),
+            "OverlayIconPixmap": dbus.Array([], signature="(iiay)", variant_level=1),
+            "AttentionIconName": vstr(""),
+            "AttentionIconPixmap": dbus.Array([], signature="(iiay)", variant_level=1),
+            "AttentionMovieName": vstr(""),
+            "ToolTip": dbus.Struct(
+                (
+                    dbus.String(""),
+                    dbus.Array([], signature="(iiay)"),
+                    dbus.String(tip),
+                    dbus.String(tip),
+                ),
+                signature="sa(iiay)ss",
+                variant_level=1,
+            ),
+            "ItemIsMenu": vbool(False),
+            "Menu": dbus.ObjectPath(MENU_PATH, variant_level=1),
+        }
+
+    def emit_changed(self):
+        self.NewTitle()
+        self.NewIcon()
+        self.NewToolTip()
+        props = self._props()
+        self.PropertiesChanged(
+            "org.kde.StatusNotifierItem",
+            {
+                "Title": props["Title"],
+                "IconName": props["IconName"],
+                "ToolTip": props["ToolTip"],
+            },
+            [],
+        )
+
+    def emit_tooltip(self):
+        self.NewToolTip()
+        props = self._props()
+        self.PropertiesChanged(
+            "org.kde.StatusNotifierItem",
+            {"ToolTip": props["ToolTip"]},
+            [],
+        )
+
+    @dbus.service.method("org.kde.StatusNotifierItem", in_signature="ii", out_signature="")
+    def Activate(self, x, y):
+        self.app.toggle()
+
+    @dbus.service.method("org.kde.StatusNotifierItem", in_signature="ii", out_signature="")
+    def SecondaryActivate(self, x, y):
+        self.app.toggle()
+
+    @dbus.service.method("org.kde.StatusNotifierItem", in_signature="is", out_signature="")
+    def Scroll(self, delta, orientation):
+        pass
+
+    @dbus.service.method("org.kde.StatusNotifierItem", in_signature="ii", out_signature="")
+    def ContextMenu(self, x, y):
+        pass
+
+    @dbus.service.signal("org.kde.StatusNotifierItem", signature="")
+    def NewTitle(self):
+        pass
+
+    @dbus.service.signal("org.kde.StatusNotifierItem", signature="")
+    def NewIcon(self):
+        pass
+
+    @dbus.service.signal("org.kde.StatusNotifierItem", signature="")
+    def NewAttentionIcon(self):
+        pass
+
+    @dbus.service.signal("org.kde.StatusNotifierItem", signature="")
+    def NewOverlayIcon(self):
+        pass
+
+    @dbus.service.signal("org.kde.StatusNotifierItem", signature="")
+    def NewToolTip(self):
+        pass
+
+    @dbus.service.signal("org.kde.StatusNotifierItem", signature="s")
+    def NewStatus(self, status):
+        pass
+
+    @dbus.service.signal("org.freedesktop.DBus.Properties", signature="sa{sv}as")
+    def PropertiesChanged(self, interface, changed, invalidated):
+        pass
+
+    @dbus.service.method("org.freedesktop.DBus.Properties", in_signature="ss", out_signature="v")
+    def Get(self, interface, prop):
+        props = self._props()
+        if str(prop) in props:
+            return props[str(prop)]
+        return vstr("")
+
+    @dbus.service.method("org.freedesktop.DBus.Properties", in_signature="s", out_signature="a{sv}")
+    def GetAll(self, interface):
+        return self._props()
+
+    @dbus.service.method("org.freedesktop.DBus.Properties", in_signature="ssv", out_signature="")
+    def Set(self, interface, prop, value):
+        pass
+
+
+class Control(dbus.service.Object):
+    def __init__(self, bus, app):
+        super().__init__(bus, CONTROL_PATH)
+        self.app = app
+
+    @dbus.service.method("org.cutefish.Caffeine", in_signature="", out_signature="")
+    def Toggle(self):
+        self.app.toggle()
+
+    @dbus.service.method("org.cutefish.Caffeine", in_signature="", out_signature="")
+    def Quit(self):
+        self.app.quit()
+
+
+def send_control(method):
+    try:
+        bus = dbus.SessionBus()
+        obj = bus.get_object(SERVICE_NAME, CONTROL_PATH)
+        getattr(obj, method)(
+            dbus_interface="org.cutefish.Caffeine",
+            timeout=2,
+        )
+        return True
+    except dbus.DBusException:
+        return False
+
+
+def main():
+    args = sys.argv[1:]
+    dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+
+    if "--quit" in args:
+        send_control("Quit")
+        return 0
+
+    toggle_on_start = "--toggle" in args
+    if toggle_on_start and send_control("Toggle"):
+        return 0
+
+    bus = dbus.SessionBus()
+
+    try:
+        service_bus_name = dbus.service.BusName(SERVICE_NAME, bus, do_not_queue=True)
+    except dbus.exceptions.NameExistsException:
+        # Ya hay una instancia en ejecución.
+        if toggle_on_start:
+            send_control("Toggle")
+        return 0
+
+    pid = os.getpid()
+    sni_name = "%s-%d-1" % (SNI_NAME_PREFIX, pid)
+    sni_bus_name = dbus.service.BusName(sni_name, bus, do_not_queue=True)
+
+    loop = GLib.MainLoop()
+    app = CaffeineApp(bus, loop)
+    app.menu = Menu(bus, app)
+    app.sni = StatusNotifierItem(bus, app)
+    Control(bus, app)
+
+    watcher_state = {"source": None}
+
+    def register_watcher():
+        watcher_state["source"] = None
+        try:
+            watcher = bus.get_object(WATCHER_NAME, WATCHER_PATH)
+            watcher.RegisterStatusNotifierItem(
+                sni_name,
+                dbus_interface="org.kde.StatusNotifierWatcher",
+                timeout=2,
+            )
+            return False
+        except dbus.DBusException:
+            watcher_state["source"] = GLib.timeout_add(2000, register_watcher)
+            return False
+
+    register_watcher()
+
+    def on_signal(signum):
+        app.quit()
+        return False
+
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, on_signal, sig)
+
+    try:
+        if toggle_on_start:
+            app.activate()
+        loop.run()
+    finally:
+        app.deactivate()
+        if watcher_state["source"] is not None:
+            GLib.source_remove(watcher_state["source"])
+            watcher_state["source"] = None
+        try:
+            bus.release_name(sni_name)
+        except dbus.DBusException:
+            pass
+        try:
+            bus.release_name(SERVICE_NAME)
+        except dbus.DBusException:
+            pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

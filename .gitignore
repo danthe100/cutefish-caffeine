@@ -1,0 +1,12 @@
+# Artefactos de construcción
+build/
+*.deb
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# Editores y sistema
+.DS_Store
+*.swp

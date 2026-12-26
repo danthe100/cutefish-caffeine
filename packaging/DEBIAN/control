@@ -1,0 +1,11 @@
+Package: cutefish-caffeine
+Version: 1.0.0
+Section: utils
+Priority: optional
+Architecture: all
+Depends: python3, python3-dbus, python3-gi, gir1.2-glib-2.0, systemd, hicolor-icon-theme
+Maintainer: Dante <dante@localhost>
+Description: Applet de cafeína para CutefishOS
+ Muestra un icono en la bandeja del sistema para activar o desactivar el
+ modo cafeína, evitando que la pantalla se apague, se bloquee o el equipo
+ se suspenda. Permite elegir la duración desde el menú contextual.

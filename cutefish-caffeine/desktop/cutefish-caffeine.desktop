@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Cafeína
+Name[es]=Cafeína
+GenericName=Caffeine Applet
+GenericName[es]=Applet de cafeína
+Comment=Evita que la pantalla se apague o se bloquee
+Comment[es]=Evita que la pantalla se apague o se bloquee
+Exec=cutefish-caffeine --toggle
+Icon=cutefish-caffeine
+Terminal=false
+Categories=Utility;
+StartupNotify=false
