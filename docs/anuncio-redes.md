@@ -53,7 +53,7 @@ para CutefishOS:
 
 📦 **Instalación** (paquete `.deb`, arquitectura `all`):
 ```sh
-sudo apt install ./cutefish-caffeine_1.0.0_all.deb
+sudo apt install ./cutefish-caffeine_1.0.1_all.deb
 ```
 Descarga: https://github.com/danthe100/cutefish-caffeine/releases/latest
 
@@ -92,7 +92,7 @@ CutefishOS que permite activar y desactivar el modo cafeína con un clic.
 
 **Instalación**
 ```sh
-sudo apt install ./cutefish-caffeine_1.0.0_all.deb
+sudo apt install ./cutefish-caffeine_1.0.1_all.deb
 ```
 
 Repositorio y descarga:
@@ -145,7 +145,7 @@ I just released **cutefish-caffeine**, a small tray applet for CutefishOS:
 
 Install:
 ```sh
-sudo apt install ./cutefish-caffeine_1.0.0_all.deb
+sudo apt install ./cutefish-caffeine_1.0.1_all.deb
 ```
 
 Code and downloads: https://github.com/danthe100/cutefish-caffeine

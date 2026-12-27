@@ -5,6 +5,7 @@
 # modo cafeína (evita el apagado de pantalla, el bloqueo y la suspensión).
 # La duración se elige desde el menú contextual.
 
+import json
 import math
 import os
 import signal
@@ -44,6 +45,7 @@ DURATIONS = (
     (16, "Siempre", 0),
 )
 DURATION_BY_ID = {item_id: minutes for item_id, _label, minutes in DURATIONS}
+VALID_DURATIONS = {minutes for _item_id, _label, minutes in DURATIONS}
 DEFAULT_DURATION = 30
 
 ID_TOGGLE = 1
@@ -52,6 +54,41 @@ ID_DURATION_MENU = 3
 ID_SEPARATOR_BOTTOM = 4
 ID_STATUS = 5
 ID_QUIT = 7
+
+
+def config_path():
+    base = os.environ.get("XDG_CONFIG_HOME")
+    if not base:
+        base = os.path.join(os.path.expanduser("~"), ".config")
+    return os.path.join(base, APP_ID, "settings.json")
+
+
+def load_duration():
+    try:
+        with open(config_path(), "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        minutes = int(data.get("duration", DEFAULT_DURATION))
+    except (OSError, ValueError, TypeError, AttributeError):
+        return DEFAULT_DURATION
+    if minutes in VALID_DURATIONS:
+        return minutes
+    return DEFAULT_DURATION
+
+
+def save_duration(minutes):
+    path = config_path()
+    tmp_path = path + ".tmp"
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            json.dump({"duration": int(minutes)}, fh)
+            fh.write("\n")
+        os.replace(tmp_path, path)
+    except OSError:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
 
 
 def vstr(value):
@@ -184,7 +221,7 @@ class CaffeineApp:
         self.inhibitor = Inhibitor(bus)
 
         self.active = False
-        self.duration = DEFAULT_DURATION
+        self.duration = load_duration()
         self.deadline = None  # time.monotonic() o None si es "Siempre"
         self.timer_id = None
         self.quitting = False
@@ -266,6 +303,7 @@ class CaffeineApp:
 
     def set_duration(self, minutes):
         self.duration = minutes
+        save_duration(minutes)
         if not self.active:
             self.activate()
             return

@@ -38,25 +38,25 @@ En **Settings → General**:
 
 En **Settings → Social preview**, sube `docs/banner.png` (1280×640).
 
-## 3. Publicar la versión v1.0.0 y el `.deb`
+## 3. Publicar la versión v1.0.1 y el `.deb`
 
 Opción A: crear la etiqueta y dejar que GitHub Actions construya y adjunte el
 `.deb` a la Release automáticamente:
 
 ```sh
-git tag -a v1.0.0 -m "cutefish-caffeine 1.0.0"
-git push origin v1.0.0
+git tag -a v1.0.1 -m "cutefish-caffeine 1.0.1"
+git push origin v1.0.1
 ```
 
 La acción `Construir .deb` se ejecuta al subir la etiqueta y crea la Release
-con el paquete `cutefish-caffeine_1.0.0_all.deb`.
+con el paquete `cutefish-caffeine_1.0.1_all.deb`.
 
 Opción B: publicar la Release manualmente con el `.deb` ya construido:
 
 ```sh
-gh release create v1.0.0 cutefish-caffeine_1.0.0_all.deb \
-  --title "cutefish-caffeine 1.0.0" \
-  --notes-file docs/notas-v1.0.0.md
+gh release create v1.0.1 cutefish-caffeine_1.0.1_all.deb \
+  --title "cutefish-caffeine 1.0.1" \
+  --notes-file docs/notas-v1.0.1.md
 ```
 
 ## 4. Anunciar en grupos y redes

@@ -22,6 +22,8 @@ cuánto tiempo mantenerlo activo.
   **Siempre**.
 - **Cuenta atrás visible** en el menú y en el tooltip; al terminar el tiempo se
   desactiva solo.
+- **Recuerda la configuración**: la última duración seleccionada se conserva
+  entre reinicios del applet.
 - **Sin dependencias pesadas**: Python 3 + `dbus-python` + GLib, sin Qt ni
   librerías de Cutefish Toolkit.
 - **Integración nativa** mediante `StatusNotifierItem` y `DBusMenu`, con
@@ -38,7 +40,7 @@ Descarga el paquete desde [Releases](https://github.com/danthe100/cutefish-caffe
 o constrúyelo tú mismo y luego instálalo:
 
 ```sh
-sudo apt install ./cutefish-caffeine_1.0.0_all.deb
+sudo apt install ./cutefish-caffeine_1.0.1_all.deb
 ```
 
 El applet se inicia automáticamente en la siguiente sesión de Cutefish. Para
@@ -74,6 +76,18 @@ Cuando está activo, el applet:
   inactividad.
 - Al desactivarse, expirar el temporizador o salir, libera ambos bloqueos.
 
+### Configuración persistente
+
+La duración elegida en el menú se guarda en:
+
+```text
+~/.config/cutefish-caffeine/settings.json
+```
+
+Al reiniciar el applet se carga automáticamente esa duración (por ejemplo,
+`4 horas` o `Siempre`). Si el archivo no existe o contiene un valor no válido,
+se usa **30 minutos** por defecto.
+
 ## Estructura del proyecto
 
 ```text
@@ -97,7 +111,7 @@ Requisitos: `dpkg-deb`, `python3`, `python3-dbus`, `python3-gi`.
 ./build-deb.sh
 ```
 
-Genera `cutefish-caffeine_1.0.0_all.deb` en la raíz del repositorio. El flujo
+Genera `cutefish-caffeine_1.0.1_all.deb` en la raíz del repositorio. El flujo
 de GitHub Actions ejecuta este mismo script en cada push y adjunta el `.deb` a
 la Release cuando se publica una etiqueta `v*`.
 
